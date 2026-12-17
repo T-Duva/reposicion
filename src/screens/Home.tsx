@@ -1,10 +1,12 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { FocusField } from '../components/FocusField'
+import { MarqueeName } from '../components/MarqueeName'
 import { DateBar, ensureOrder, todayISO } from '../components/DateBar'
 import { enterTo } from '../lib/keys'
 import { newId } from '../lib/id'
 import { nameMatchesQuery } from '../lib/nameFilter'
-import { formatDateISO, parseArNumber } from '../lib/format'
+import { productNameFromStockPlus } from '../lib/stockAddFromFilter'
+import { parseArNumber } from '../lib/format'
 import { DEFAULT_RUBROS, isDefaultRubro } from '../lib/stockRubros'
 import {
   clearStockPendingAdds,
@@ -16,10 +18,8 @@ import {
   registerStockPendingAddsFlusher,
   saveStockDraftNames,
 } from '../lib/stockDraftFlush'
-import {
-  ensureStockCatalogFromBackup,
-  stockCatalogReconcilePatches,
-} from '../lib/localDb'
+import { stockCatalogReconcilePatches } from '../lib/localDb'
+import { addDepotIngress, depotQtyFor, miniQtyFor, withDepotQty } from '../lib/stockQty'
 import { useApp } from '../state/store'
 import type { Patch, StockItem } from '../types'
 
@@ -29,12 +29,15 @@ function stockItemLabel(item: StockItem, productName?: string): string {
   return (productName || '').trim()
 }
 
-export function Home() {
+type HomeMode = 'view' | 'ingest'
+
+export function Home({ mode = 'view' }: { mode?: HomeMode }) {
   const db = useApp((s) => s.db)
   const user = useApp((s) => s.user)
   const apply = useApp((s) => s.apply)
   const applyAll = useApp((s) => s.applyAll)
   const orderId = useApp((s) => s.orderId)
+  const connected = useApp((s) => s.connected)
   const setOrderId = useApp((s) => s.setOrderId)
   const [q, setQ] = useState('')
   const [open, setOpen] = useState<Record<string, boolean>>({})
@@ -43,9 +46,22 @@ export function Home() {
   const [addQ, setAddQ] = useState<Record<string, string>>({})
   const [focusItemId, setFocusItemId] = useState<string | null>(null)
   const [draftNames, setDraftNames] = useState<Record<string, string>>(() => loadStockDraftNames())
+  const [ingressDraft, setIngressDraft] = useState<Record<string, string>>({})
+  const [depotDraft, setDepotDraft] = useState<Record<string, string>>({})
   const addQRef = useRef(addQ)
   addQRef.current = addQ
   const draftTimerRef = useRef<Record<string, number>>({})
+  // Valor mostrado al enfocar "Depósito": si no se tocó, al salir NO se reescribe (evita pisar con datos viejos).
+  const depotOrigRef = useRef<Record<string, string>>({})
+
+  const offline = !connected
+  // Catálogo (alta/baja/nombre): en Stock e Ingresar stock, si hay servidor.
+  // Cantidades de ingreso a depósito: solo Ingresar stock.
+  const canManageCatalog = !offline
+  const canEditQty = mode === 'ingest' && !offline
+  const canEditDepot = !offline
+  const nameReadOnly = offline
+  const isIngest = mode === 'ingest'
 
   const flushStockEdits = () => {
     for (const t of Object.values(draftTimerRef.current)) window.clearTimeout(t)
@@ -58,14 +74,9 @@ export function Home() {
     if (!trimmed) return
     const state = useApp.getState()
     if (!state.user) return
-    const catalog = ensureStockCatalogFromBackup(state.db)
-    const item =
-      state.db.stockItems.find((s) => s.id === itemId) ??
-      catalog.stockItems.find((s) => s.id === itemId)
+    const item = state.db.stockItems.find((s) => s.id === itemId)
     if (!item) return
-    const prod =
-      state.db.products.find((p) => p.id === item.productId) ??
-      catalog.products.find((p) => p.id === item.productId)
+    const prod = state.db.products.find((p) => p.id === item.productId)
     const patches: Patch[] = [{ op: 'upsert', col: 'stockItems', row: { ...item, label: trimmed } }]
     if (prod) {
       patches.unshift({ op: 'upsert', col: 'products', row: { ...prod, name: trimmed } })
@@ -86,23 +97,17 @@ export function Home() {
     })
   }
 
-  const scheduleDraftCommit = (itemId: string, name: string) => {
-    const prev = draftTimerRef.current[itemId]
-    if (prev) window.clearTimeout(prev)
-    if (!name.trim()) return
-    draftTimerRef.current[itemId] = window.setTimeout(() => {
-      delete draftTimerRef.current[itemId]
-      commitItemLabelToDb(itemId, name)
-    }, 400)
-  }
-
   const patchDraftNames = (itemId: string, name: string) => {
+    const prevTimer = draftTimerRef.current[itemId]
+    if (prevTimer) {
+      window.clearTimeout(prevTimer)
+      delete draftTimerRef.current[itemId]
+    }
     setDraftNames((prev) => {
       const next = { ...prev, [itemId]: name }
       saveStockDraftNames(next)
       return next
     })
-    scheduleDraftCommit(itemId, name)
   }
 
   const patchAddQ = (rubroId: string, value: string) => {
@@ -111,19 +116,19 @@ export function Home() {
     setAddQ(next)
   }
 
-  const clearAddQ = (rubroId: string) => {
-    const next = { ...addQRef.current, [rubroId]: '' }
-    addQRef.current = next
-    setAddQ(next)
-  }
-
-  // Cada vez que se abre Stock: confirmar borradores de nombres y rescatar ítems del backup.
+  // Cada vez que se abre Stock: confirmar borradores de nombres (el catálogo viene del servidor).
   useEffect(() => {
     const state = useApp.getState()
-    if (!state.user) return
-    commitStockDraftsBestEffort(state.db, state.user, (p) => state.applyAll(p), () => useApp.getState().db)
-    const reconcile = stockCatalogReconcilePatches(useApp.getState().db)
-    if (reconcile.length) state.applyAll(reconcile)
+    if (!state.user || !state.connected) return
+    try {
+      commitStockDraftsBestEffort(state.db, state.user, (p) => state.applyAll(p), () => useApp.getState().db, {
+        connected: state.connected,
+      })
+      const reconcile = stockCatalogReconcilePatches(useApp.getState().db)
+      if (reconcile.length) state.applyAll(reconcile)
+    } catch {
+      /* Stock se muestra igual con lo que haya en memoria */
+    }
   }, [])
 
   // addQ es SOLO filtro: nunca crear productos al salir / flush.
@@ -132,7 +137,7 @@ export function Home() {
   useEffect(() => {
     const flushDrafts = () => {
       const state = useApp.getState()
-      if (!state.user) return
+      if (!state.user || !state.connected) return
       if (commitStockDraftsFromDb(state.db, state.user, (p) => state.applyAll(p))) {
         setDraftNames({})
       }
@@ -151,27 +156,17 @@ export function Home() {
       for (const t of Object.values(draftTimerRef.current)) window.clearTimeout(t)
       draftTimerRef.current = {}
       const state = useApp.getState()
-      if (!state.user) return
+      if (!state.user || !state.connected) return
       commitStockDraftsBestEffort(
         state.db,
         state.user,
         (p) => state.applyAll(p),
         () => useApp.getState().db,
+        { connected: state.connected, force: true },
       )
     },
     [],
   )
-  useEffect(() => {
-    saveStockDraftNames(draftNames)
-    if (!Object.keys(draftNames).length) return
-    const t = window.setTimeout(() => {
-      const state = useApp.getState()
-      if (!state.user) return
-      commitStockDraftsBestEffort(state.db, state.user, (p) => state.applyAll(p), () => useApp.getState().db)
-      setDraftNames(loadStockDraftNames())
-    }, 50)
-    return () => window.clearTimeout(t)
-  }, [draftNames])
 
   // Filtro en memoria solamente (no persistir como "pending add").
   useEffect(() => {
@@ -179,7 +174,7 @@ export function Home() {
   }, [])
 
   useEffect(() => {
-    if (!user) return
+    if (!user || !connected) return
     const have = new Set((db.rubros || []).map((r) => r.id))
     const missing = DEFAULT_RUBROS.filter((r) => !have.has(r.id))
     if (!missing.length) return
@@ -196,10 +191,10 @@ export function Home() {
         },
       })),
     )
-  }, [user, db.rubros, applyAll])
+  }, [user, connected, db.rubros, applyAll])
 
   useEffect(() => {
-    if (!user) return
+    if (!user || !connected) return
     const known = new Set((db.rubros || []).map((r) => r.id))
     const missingRubroIds = new Set<string>()
     for (const item of db.stockItems || []) {
@@ -220,14 +215,21 @@ export function Home() {
         return { op: 'upsert' as const, col: 'rubros' as const, row }
       }),
     )
-  }, [user, db.rubros, db.stockItems, applyAll])
+  }, [user, connected, db.rubros, db.stockItems, applyAll])
 
   useLayoutEffect(() => {
     if (!user) return
     const active = db.orders.find((o) => o.id === orderId)
     if (active) return
+    if (!connected) {
+      const today = todayISO()
+      const byDate = db.orders.find((o) => o.date === today)
+      if (byDate) setOrderId(byDate.id)
+      else if (orderId) setOrderId(null)
+      return
+    }
     ensureOrder(db.orders, todayISO(), user, (p) => apply(p), setOrderId)
-  }, [user, db.orders, orderId, apply, setOrderId])
+  }, [user, connected, db.orders, orderId, apply, setOrderId])
 
   const rubros = useMemo(
     () => [...(db.rubros || [])].sort((a, b) => a.sort - b.sort || a.createdAt - b.createdAt),
@@ -236,43 +238,29 @@ export function Home() {
 
   const itemsByRubro = useMemo(() => {
     const map = new Map<string, StockItem[]>()
-    const products = db.products || []
     for (const item of db.stockItems || []) {
       const list = map.get(item.rubroId) || []
-      // Un solo renglón por productId. Los vacíos (sin nombre) NO se colapsan entre sí.
-      if (list.some((s) => s.productId === item.productId)) continue
-      const label = stockItemLabel(item, products.find((p) => p.id === item.productId)?.name)
-        .trim()
-        .toLowerCase()
-      if (label) {
-        if (
-          list.some((s) => {
-            const other = stockItemLabel(s, products.find((p) => p.id === s.productId)?.name)
-              .trim()
-              .toLowerCase()
-            return other === label
-          })
-        ) {
-          continue
-        }
-      }
+      // Un renglón por id de ítem. El + puede crear otro producto con el mismo texto.
+      if (list.some((s) => s.id === item.id)) continue
       list.push(item)
       map.set(item.rubroId, list)
     }
     return map
-  }, [db.stockItems, db.products])
+  }, [db.stockItems])
 
   const query = q.trim()
   const activeOrder = db.orders.find((o) => o.id === orderId)
   const activeDate = activeOrder?.date || null
   const stockDate = activeDate || todayISO()
-  const stockDateLabel = formatDateISO(stockDate)
 
   useEffect(() => {
-    if (!activeDate) return
-    const toMigrate = (db.stockItems || []).filter(
-      (item) => (!item.qtyByDate || Object.keys(item.qtyByDate).length === 0) && Number(item.qty) !== 0,
-    )
+    if (!activeDate || !connected) return
+    const toMigrate = (db.stockItems || []).filter((item) => {
+      const dated = item.qtyByDate?.[activeDate]
+      if (Number.isFinite(dated)) return false
+      if (item.qtyByDate && Object.keys(item.qtyByDate).length > 0) return false
+      return Number(item.qty) !== 0
+    })
     if (!toMigrate.length) return
     applyAll(
       toMigrate.map((item) => ({
@@ -280,38 +268,24 @@ export function Home() {
         col: 'stockItems' as const,
         row: {
           ...item,
-          qtyByDate: { [activeDate]: Number(item.qty) || 0 },
+          qtyByDate: { ...(item.qtyByDate || {}), [activeDate]: Number(item.qty) || 0 },
         },
       })),
     )
-  }, [activeDate, db.stockItems, applyAll])
-
-  useEffect(() => {
-    if (!user) return
-    setOpen((prev) => {
-      if (Object.keys(prev).length > 0) return prev
-      const next = { ...prev }
-      let changed = false
-      for (const rubro of rubros) {
-        if ((itemsByRubro.get(rubro.id) || []).length > 0 && !next[rubro.id]) {
-          next[rubro.id] = true
-          changed = true
-        }
-      }
-      return changed ? next : prev
-    })
-  }, [user, rubros, itemsByRubro])
+  }, [activeDate, connected, db.stockItems, applyAll])
 
   const visibleRubros = useMemo(() => {
     if (!query) return rubros
     return rubros.filter((r) => {
       const items = itemsByRubro.get(r.id) || []
+      // El renglón recién creado con + no debe esconder el rubro por el filtro.
+      if (focusItemId && items.some((item) => item.id === focusItemId)) return true
       return items.some((item) => {
         const name = stockItemLabel(item, db.products.find((p) => p.id === item.productId)?.name)
         return nameMatchesQuery(name, query)
       })
     })
-  }, [query, rubros, itemsByRubro, db.products])
+  }, [query, rubros, itemsByRubro, db.products, focusItemId])
 
   const toggleRubro = (id: string) => {
     flushStockEdits()
@@ -319,7 +293,7 @@ export function Home() {
   }
 
   const addRubro = () => {
-    if (!user) return
+    if (!canManageCatalog || !user) return
     const name = newRubroName.trim()
     if (!name) return
     const exists = rubros.some((r) => r.name.toLowerCase() === name.toLowerCase())
@@ -340,16 +314,21 @@ export function Home() {
   }
 
   const addBlankInRubro = (rubroId: string) => {
-    flushStockEdits()
     if (!user) return
-    // Siempre crear uno nuevo: el + debe permitir infinitos productos por rubro.
+    if (!canManageCatalog) {
+      useApp.setState({ toast: offline ? 'Sin servidor — no se puede agregar.' : 'No se puede agregar ahora.' })
+      return
+    }
+    flushStockEdits()
+    const fromFilter = productNameFromStockPlus(addQRef.current[rubroId] || '', q)
+    const name = fromFilter.name
     const productId = newId()
     const itemId = newId()
-    applyAll([
+    const ok = applyAll([
       {
         op: 'upsert',
         col: 'products',
-        row: { id: productId, name: '', createdBy: user, createdAt: Date.now() },
+        row: { id: productId, name, createdBy: user, createdAt: Date.now() },
       },
       {
         op: 'upsert',
@@ -359,42 +338,91 @@ export function Home() {
           rubroId,
           productId,
           qty: 0,
+          miniQty: 0,
+          ...(name ? { label: name } : {}),
           createdBy: user,
           createdAt: Date.now(),
         },
       },
     ])
+    if (!ok) return
+    if (fromFilter.clearRubroFilter) patchAddQ(rubroId, '')
+    // Nombre vacío: limpiar filtro global para que el renglón nuevo se vea.
+    if (!name && q.trim()) setQ('')
     setOpen((prev) => ({ ...prev, [rubroId]: true }))
     setFocusItemId(itemId)
-  }
-
-  const qtyForItem = (item: StockItem): number => {
-    const dated = item.qtyByDate?.[stockDate]
-    if (Number.isFinite(dated)) return Number(dated) || 0
-    // Compatibilidad: si nunca se cargó por fecha, usar qty legacy.
-    if (!item.qtyByDate || Object.keys(item.qtyByDate).length === 0) return Number(item.qty) || 0
-    // En modo por fecha, si ya hay historial por fecha pero no para ese día, arrancar en 0.
-    return 0
   }
 
   const ensureActiveStockDate = (): string | null => {
     if (!user) return null
     if (activeDate) return activeDate
+    if (!connected) return todayISO()
     const iso = todayISO()
     const order = ensureOrder(db.orders, iso, user, (p) => apply(p), setOrderId)
-    return order.date
+    return order?.date ?? iso
   }
 
   const setQtyForItem = (item: StockItem, nextQty: number) => {
+    if (!canEditQty) return
     const targetDate = ensureActiveStockDate() || stockDate
+    if (nextQty <= 0) return
+    const fresh = useApp.getState().db.stockItems.find((s) => s.id === item.id) || item
     apply({
       op: 'upsert',
       col: 'stockItems',
-      row: {
-        ...item,
-        qty: nextQty,
-        qtyByDate: { ...(item.qtyByDate || {}), [targetDate]: nextQty },
-      },
+      row: addDepotIngress(fresh, targetDate, nextQty),
+    })
+  }
+
+  const setDepotBalance = (item: StockItem, nextQty: number) => {
+    if (!canEditDepot) return
+    const targetDate = ensureActiveStockDate() || stockDate
+    if (!Number.isFinite(nextQty) || nextQty < 0) return
+    const fresh = useApp.getState().db.stockItems.find((s) => s.id === item.id) || item
+    apply({
+      op: 'upsert',
+      col: 'stockItems',
+      row: withDepotQty(fresh, targetDate, nextQty),
+    })
+  }
+
+  const commitIngressDraft = (itemId: string) => {
+    if (!canEditQty) return
+    const raw = ingressDraft[itemId] || ''
+    const amount = parseArNumber(raw)
+    if (amount <= 0) return
+    const item = useApp.getState().db.stockItems.find((s) => s.id === itemId)
+    if (!item) return
+    setQtyForItem(item, amount)
+    setIngressDraft((prev) => {
+      const next = { ...prev }
+      delete next[itemId]
+      return next
+    })
+  }
+
+  const commitDepotDraft = (itemId: string) => {
+    if (!canEditDepot) return
+    if (!(itemId in depotDraft)) return
+    const raw = depotDraft[itemId] || ''
+    if (raw === depotOrigRef.current[itemId]) {
+      delete depotOrigRef.current[itemId]
+      setDepotDraft((prev) => {
+        const next = { ...prev }
+        delete next[itemId]
+        return next
+      })
+      return
+    }
+    delete depotOrigRef.current[itemId]
+    const amount = parseArNumber(raw)
+    const item = useApp.getState().db.stockItems.find((s) => s.id === itemId)
+    if (!item) return
+    setDepotBalance(item, amount)
+    setDepotDraft((prev) => {
+      const next = { ...prev }
+      delete next[itemId]
+      return next
     })
   }
 
@@ -405,21 +433,38 @@ export function Home() {
   }, [focusItemId])
 
   return (
-    <div className="page stock-page">
+    <div className={`page stock-page${offline ? ' stock-readonly' : ''}`}>
       <div className="stock-top">
-        <DateBar mode="create" label="Fecha · cantidades del día" commitOnBlur commitOnMount commitLabel="Ir" />
+        <DateBar
+          mode="create"
+          label={isIngest ? 'Fecha · ingreso a depósito' : 'Fecha · cantidades del día'}
+          commitOnBlur
+          commitLabel="Ir"
+        />
       </div>
       <header className="page-head">
-        <h1>Stock</h1>
+        <h1>{isIngest ? 'Ingresar stock' : 'Stock'}</h1>
         <button
           type="button"
           className="btn ghost stock-add-rubro"
           aria-label="Agregar rubro"
-          onClick={() => setAddingRubro((v) => !v)}
+          disabled={!canManageCatalog}
+          onClick={() => {
+            if (!canManageCatalog) {
+              useApp.setState({ toast: 'Sin servidor — no se puede agregar.' })
+              return
+            }
+            setAddingRubro((v) => !v)
+          }}
         >
           +
         </button>
       </header>
+      {!isIngest && (
+        <p className="muted stock-hint">
+          Acá podés agregar productos y poner el valor de depósito. Ingresar stock suma mercadería del día.
+        </p>
+      )}
       <div className="stock-scroll">
       <FocusField id="stock-search">
         <label className="search">
@@ -429,6 +474,9 @@ export function Home() {
             enterKeyHint="search"
             placeholder="Ej. coca"
             onChange={(e) => setQ(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') e.preventDefault()
+            }}
           />
         </label>
       </FocusField>
@@ -448,6 +496,9 @@ export function Home() {
         </FocusField>
       )}
 
+      {visibleRubros.length === 0 && !query && (
+        <p className="empty">No hay rubros todavía. Tocá + para agregar uno.</p>
+      )}
       {visibleRubros.length === 0 && query && (
         <p className="empty">Nada coincide con «{query}».</p>
       )}
@@ -460,6 +511,7 @@ export function Home() {
           const filterText = typed || query
           const items = filterText
             ? allItems.filter((item) => {
+                if (item.id === focusItemId) return true
                 const name = stockItemLabel(item, db.products.find((p) => p.id === item.productId)?.name)
                 return nameMatchesQuery(name, filterText)
               })
@@ -485,6 +537,7 @@ export function Home() {
                     type="button"
                     className="icon-x"
                     aria-label={`Borrar ${rubro.name}`}
+                    disabled={!canManageCatalog}
                     onClick={() => apply({ op: 'remove', col: 'rubros', id: rubro.id })}
                   >
                     ×
@@ -494,6 +547,7 @@ export function Home() {
                   type="button"
                   className="btn ghost stock-add-item"
                   aria-label={`Agregar producto en ${rubro.name}`}
+                  disabled={!canManageCatalog}
                   onClick={() => addBlankInRubro(rubro.id)}
                 >
                   +
@@ -509,6 +563,9 @@ export function Home() {
                         enterKeyHint="search"
                         placeholder="Buscar en este rubro…"
                         onChange={(e) => patchAddQ(rubro.id, e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') e.preventDefault()
+                        }}
                       />
                     </label>
                   </FocusField>
@@ -521,9 +578,14 @@ export function Home() {
                     {items.map((item) => {
                       const prod = db.products.find((p) => p.id === item.productId)
                       const savedName = stockItemLabel(item, prod?.name)
-                      const displayName = item.id in draftNames ? draftNames[item.id] : savedName
+                      const draft = draftNames[item.id]
+                      const editingEmpty = typeof draft === 'string' && !draft.trim() && focusItemId === item.id
+                      const displayName = typeof draft === 'string' && (draft.trim() || editingEmpty) ? draft : savedName
                       const hit = !!filterText && nameMatchesQuery(displayName, filterText)
+                      const mini = miniQtyFor(item, stockDate)
+                      const depot = depotQtyFor(item, stockDate)
                       const commitItemName = (name: string) => {
+                        if (nameReadOnly) return
                         const pending = draftTimerRef.current[item.id]
                         if (pending) {
                           window.clearTimeout(pending)
@@ -533,93 +595,186 @@ export function Home() {
                       }
                       return (
                         <li key={item.id} className={`stock-item${hit ? ' hit' : ''}`}>
-                          <input
-                            className="name-in"
-                            value={displayName}
-                            aria-label="Producto o descripción"
-                            data-stock-item={item.id}
-                            autoFocus={focusItemId === item.id}
-                            onChange={(e) => patchDraftNames(item.id, e.target.value)}
-                            onBlur={(e) => commitItemName(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key !== 'Enter' || e.shiftKey) return
-                              e.preventDefault()
-                              commitItemName((e.target as HTMLInputElement).value)
-                            }}
-                          />
-                          <label className="qty-in stock-qty">
-                            <span>Cant. ({stockDateLabel})</span>
-                            <input
-                              className="qty-narrow"
-                              inputMode="decimal"
-                              enterKeyHint="done"
-                              value={qtyForItem(item) || ''}
-                              onFocus={() => {
-                                ensureActiveStockDate()
+                          {nameReadOnly || focusItemId !== item.id ? (
+                            <button
+                              type="button"
+                              className="stock-name-btn"
+                              aria-label="Producto o descripción"
+                              disabled={nameReadOnly}
+                              onClick={() => {
+                                if (nameReadOnly) return
+                                setFocusItemId(item.id)
                               }}
-                              onChange={(e) => setQtyForItem(item, parseArNumber(e.target.value))}
+                            >
+                              <MarqueeName name={displayName || 'Sin nombre'} />
+                            </button>
+                          ) : (
+                            <input
+                              className="name-in"
+                              value={displayName}
+                              placeholder="Nombre"
+                              aria-label="Producto o descripción"
+                              data-stock-item={item.id}
+                              autoFocus
+                              onFocus={() => setFocusItemId(item.id)}
+                              onChange={(e) => {
+                                patchDraftNames(item.id, e.target.value)
+                              }}
+                              onBlur={(e) => {
+                                const name = e.target.value
+                                if (!name.trim()) {
+                                  const pending = draftTimerRef.current[item.id]
+                                  if (pending) {
+                                    window.clearTimeout(pending)
+                                    delete draftTimerRef.current[item.id]
+                                  }
+                                  setDraftNames((prev) => {
+                                    if (!(item.id in prev)) return prev
+                                    const next = { ...prev }
+                                    delete next[item.id]
+                                    saveStockDraftNames(next)
+                                    return next
+                                  })
+                                  setFocusItemId(null)
+                                  return
+                                }
+                                commitItemName(name)
+                                setFocusItemId(null)
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key !== 'Enter' || e.shiftKey) return
+                                e.preventDefault()
+                                commitItemName((e.target as HTMLInputElement).value)
+                                setFocusItemId(null)
+                              }}
                             />
-                          </label>
+                          )}
+                          {isIngest ? (
+                            <>
+                              <label className="qty-in stock-qty" title="Stock depósito">
+                                <span>Hay</span>
+                                <input
+                                  className="qty-narrow"
+                                  inputMode="decimal"
+                                  enterKeyHint="done"
+                                  readOnly={!canEditDepot}
+                                  value={
+                                    item.id in depotDraft
+                                      ? depotDraft[item.id]
+                                      : String(depot || 0)
+                                  }
+                                  onFocus={() => {
+                                    if (canEditDepot) ensureActiveStockDate()
+                                    setFocusItemId(item.id)
+                                    setDepotDraft((prev) => {
+                                      if (item.id in prev) return prev
+                                      depotOrigRef.current[item.id] = String(depot || 0)
+                                      return { ...prev, [item.id]: String(depot || 0) }
+                                    })
+                                  }}
+                                  onChange={(e) =>
+                                    setDepotDraft((prev) => ({ ...prev, [item.id]: e.target.value }))
+                                  }
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault()
+                                      commitDepotDraft(item.id)
+                                    }
+                                  }}
+                                  onBlur={() => commitDepotDraft(item.id)}
+                                />
+                              </label>
+                              <label className="qty-in stock-qty">
+                                <span>Ingreso</span>
+                                <input
+                                  className="qty-narrow"
+                                  inputMode="decimal"
+                                  enterKeyHint="done"
+                                  readOnly={!canEditQty}
+                                  placeholder="0"
+                                  value={ingressDraft[item.id] || ''}
+                                  onFocus={() => {
+                                    if (canEditQty) ensureActiveStockDate()
+                                    setFocusItemId(item.id)
+                                  }}
+                                  onChange={(e) =>
+                                    setIngressDraft((prev) => ({ ...prev, [item.id]: e.target.value }))
+                                  }
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault()
+                                      commitIngressDraft(item.id)
+                                    }
+                                  }}
+                                  onBlur={() => commitIngressDraft(item.id)}
+                                />
+                              </label>
+                            </>
+                          ) : (
+                            <>
+                              <label className="qty-in stock-qty" title="Stock depósito">
+                                <span>Depósito</span>
+                                <input
+                                  className="qty-narrow"
+                                  inputMode="decimal"
+                                  enterKeyHint="done"
+                                  readOnly={!canEditDepot}
+                                  value={
+                                    item.id in depotDraft
+                                      ? depotDraft[item.id]
+                                      : String(depot || 0)
+                                  }
+                                  onFocus={() => {
+                                    if (canEditDepot) ensureActiveStockDate()
+                                    setFocusItemId(item.id)
+                                    setDepotDraft((prev) => {
+                                      if (item.id in prev) return prev
+                                      depotOrigRef.current[item.id] = String(depot || 0)
+                                      return { ...prev, [item.id]: String(depot || 0) }
+                                    })
+                                  }}
+                                  onChange={(e) =>
+                                    setDepotDraft((prev) => ({ ...prev, [item.id]: e.target.value }))
+                                  }
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault()
+                                      commitDepotDraft(item.id)
+                                    }
+                                  }}
+                                  onBlur={() => commitDepotDraft(item.id)}
+                                />
+                              </label>
+                              <span className="qty-in stock-qty stock-qty-view" title="Stock mini">
+                                <span>Mini</span>
+                                <strong className="qty-narrow">{mini || 0}</strong>
+                              </span>
+                            </>
+                          )}
                           <button
                             type="button"
                             className="icon-x"
                             aria-label="Sacar del stock"
-                            onClick={() => {
-                              const state = useApp.getState()
-                              // Incluir backup: fantasmas solo en storage también salen con el ×.
-                              const catalog = ensureStockCatalogFromBackup(state.db)
-                              const live = catalog.stockItems || []
-                              const products = catalog.products || []
-                              const drafts = { ...loadStockDraftNames(), ...draftNames }
-                              const labelOf = (s: StockItem) => {
-                                const draft = (drafts[s.id] || '').trim().toLowerCase()
-                                if (draft) return draft
-                                return stockItemLabel(
-                                  s,
-                                  products.find((p) => p.id === s.productId)?.name,
-                                )
-                                  .trim()
-                                  .toLowerCase()
-                              }
-                              const needle = labelOf(item)
-                              const twins = live.filter((s) => {
-                                if (s.id === item.id) return true
-                                if (s.rubroId !== item.rubroId) return false
-                                if (s.productId === item.productId) return true
-                                const other = labelOf(s)
-                                // Sin nombre: todos los vacíos del rubro son el mismo “fantasma”.
-                                if (!needle) return !other
-                                return other === needle
-                              })
-                              const ids = twins.length ? twins.map((s) => s.id) : [item.id]
-                              for (const id of ids) {
-                                const t = draftTimerRef.current[id]
-                                if (t) {
-                                  window.clearTimeout(t)
-                                  delete draftTimerRef.current[id]
-                                }
+                            disabled={!canManageCatalog}
+                            onPointerDown={(e) => {
+                              e.preventDefault()
+                              if (!canManageCatalog) return
+                              const id = item.id
+                              if (!id) return
+                              const t = draftTimerRef.current[id]
+                              if (t) {
+                                window.clearTimeout(t)
+                                delete draftTimerRef.current[id]
                               }
                               setDraftNames((prev) => {
-                                let changed = false
+                                if (!(id in prev)) return prev
                                 const next = { ...prev }
-                                for (const id of ids) {
-                                  if (id in next) {
-                                    delete next[id]
-                                    changed = true
-                                  }
-                                }
-                                if (!changed) return prev
+                                delete next[id]
                                 saveStockDraftNames(next)
                                 return next
                               })
-                              // Hay que vaciar addQRef si el filtro coincidía con el borrado.
-                              const typed = (addQRef.current[item.rubroId] || '').trim().toLowerCase()
-                              if (typed && typed === needle) clearAddQ(item.rubroId)
-                              if (ids.length === 1) {
-                                apply({ op: 'remove', col: 'stockItems', id: ids[0] })
-                              } else {
-                                applyAll(ids.map((id) => ({ op: 'remove' as const, col: 'stockItems' as const, id })))
-                              }
+                              if (focusItemId === id) setFocusItemId(null)
+                              apply({ op: 'remove', col: 'stockItems', id })
                             }}
                           >
                             ×
